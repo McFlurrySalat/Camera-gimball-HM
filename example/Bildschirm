@@ -1,0 +1,48 @@
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// Displaygröße
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+// I2C Display Erzeugung
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// Globale Variable für den aktuellen Displaytext
+String myText = "";
+
+void setup() {
+  Serial.begin(115200);
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("Display nicht gefunden!");
+    for(;;);
+  }
+  myText = "System startet...";
+  updateDisplay();
+  delay(1000);
+}
+void loop() {
+
+  MotorAnzeige(); // Sensorwert anzeigen
+  delay(1500);
+
+  // Dynamischer Text aus millis()
+  myText = "Millis: " + String(millis());
+  updateDisplay();
+  delay(1500);
+}
+
+void updateDisplay() {
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.println(myText);
+  display.display();
+}
+
+void MotorAnzeige() {
+  int sensorWert = analogRead(A0);
+  myText = "Sensor: " + String(sensorWert);
+  updateDisplay();
+}

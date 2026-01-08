@@ -1,0 +1,922 @@
+#include <AccelStepper.h>
+#include <ESP32Servo.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+Preferences prefs;
+WebServer server(80);
+
+// ----------------- AP WiFi -----------------
+const char* AP_PASS = "12345678"; // min 8 chars
+
+String chipIdShort() {
+  uint64_t mac = ESP.getEfuseMac();
+  char buf[7];
+  snprintf(buf, sizeof(buf), "%02X%02X%02X",
+           (uint8_t)(mac >> 16),
+           (uint8_t)(mac >> 8),
+           (uint8_t)mac);
+  return String(buf);
+}
+
+String apName() { return "RobotArm-" + chipIdShort(); }
+
+// ----------------- Debug -----------------
+#define DBG(msg)  do { Serial.print("[DBG ] ");  Serial.println(msg); } while (0)
+#define WARN(msg) do { Serial.print("[WARN] "); Serial.println(msg); } while (0)
+#define MARK(msg) do { Serial.print("[MARK] "); Serial.println(msg); } while (0)
+
+// ================================================================
+// FAST LOOP FRIENDLY: yield oft, Web nur selten (bremst Steppers nicht)
+// ================================================================
+const uint16_t WEB_TICK_DIV = 200;
+
+inline void webTickRare() {
+  static uint16_t c = 0;
+  yield();
+  if (++c >= WEB_TICK_DIV) {
+    c = 0;
+    server.handleClient();
+  }
+}
+
+// ================================================================
+// PIN DEFINITIONS
+// ================================================================
+// --- Servos ---
+const int Roll_SERVO_PIN  = 21;
+const int Pitch_SERVO_PIN = 22;
+
+// --- Base stepper pins ---
+const int Base_Step_Pin   = 27;
+const int Base_Dir_Pin    = 26;
+const int Base_Enable_Pin = 19;
+
+// --- Shoulder stepper pins ---
+const int Shoulder_Step_Pin   = 4;
+const int Shoulder_Dir_Pin    = 2;
+const int Shoulder_Enable_Pin = 19;
+
+// --- Elbow stepper pins ---
+const int Elbow_Step_Pin   = 18;
+const int Elbow_Dir_Pin    = 5;
+const int Elbow_Enable_Pin = 19;
+
+// --- Buttons ---
+const int Buttonleft_Pin    = 14;
+const int Buttonright_Pin   = 15;
+const int Buttonchange_Pin  = 25;
+const int Buttonmemory1_Pin = 12;
+const int Buttonmemory2_Pin = 13;
+const int Buttonmemory3_Pin = 23; // Memory 3 = Home
+const int Buttonmemory4_Pin = 16; // not used
+
+// --- Limit switches for steppers (home) ---
+const int BASE_HOME_POS     = 34;
+const int SHOULDER_HOME_POS = 0;
+const int ELBOW_HOME_POS    = 33;
+
+// ================================================================
+// GLOBALS
+// ================================================================
+int Selected_Motor = 0; // 0=base, 1=shoulder, 2=elbow, 3=roll, 4=pitch
+
+// Memory 1
+long MB1 = 0, MS1 = 0, ME1 = 0;
+uint8_t MR1 = 0, MP1 = 45;
+
+// Memory 2
+long MB2 = 0, MS2 = 0, ME2 = 0;
+uint8_t MR2 = 0, MP2 = 45;
+
+// Memory 3 (Home)
+long MB3 = 0, MS3 = 0, ME3 = 0;
+uint8_t MR3 = 45, MP3 = 45;
+
+AccelStepper steppers[3] = {
+  AccelStepper(AccelStepper::DRIVER, Base_Step_Pin, Base_Dir_Pin),
+  AccelStepper(AccelStepper::DRIVER, Shoulder_Step_Pin, Shoulder_Dir_Pin),
+  AccelStepper(AccelStepper::DRIVER, Elbow_Step_Pin, Elbow_Dir_Pin)
+};
+
+Servo servos[2];
+const int SERVO_PINS[2]  = { Roll_SERVO_PIN, Pitch_SERVO_PIN };
+const int HOME_PINS[3]   = { BASE_HOME_POS, SHOULDER_HOME_POS, ELBOW_HOME_POS };
+const char* MOTOR_NAMES[5] = { "Base", "Shoulder", "Elbow", "Roll", "Pitch" };
+
+const int SERVO_HOME_POS[2] = { 45, 45 };
+
+// Homing direction per axis (leave as-is; your homing works)
+const int HOME_DIR[3] = { 1, -1, 1 };
+
+// Memory button hold settings (no millis, only delay)
+const uint16_t HOLD_STEP_MS = 50;
+const uint16_t HOLD_TIME_MS = 5000;
+
+// =====================
+// Jog-Speed Einstellungen
+// =====================
+const int JOG_SPEED_OTHER = 3000;
+int JOG_SPEED_BASE = 800;
+
+const int MAXSPEED_OTHER = 16000;
+const int MAXSPEED_BASE  = 6000;
+
+//  Motor direction mapping: Right button -> motor speed sign (per axis)
+const int JOG_RIGHT_SIGN[3] = { +1, -1, +1 };
+
+// ----------------- Web Jog State -----------------
+volatile bool webJogActive = false;
+volatile int  webJogDir    = 0; // -1 left, +1 right
+unsigned long lastServoStepMs = 0;
+
+// ================================================================
+//  CHG Software-Filter (Noise + stuck LOW)
+// ================================================================
+const uint8_t  CHG_SAMPLE_MS  = 5;
+const uint16_t CHG_STABLE_MS  = 120;
+static uint32_t chgLastSampleMs = 0;
+static uint16_t chgLowAccumMs   = 0;
+static bool chgLatched          = false;
+
+// ================================================================
+// LIMIT SWITCH stable LOW filter
+// ================================================================
+const uint8_t  LIM_SAMPLE_MS = 2;
+const uint16_t LIM_STABLE_MS = 10;
+
+static uint32_t limLastSampleMs[3] = {0,0,0};
+static uint16_t limLowAccumMs[3]   = {0,0,0};
+
+// ================================================================
+// LIMIT SWITCH Approach-Latch
+// ================================================================
+static bool   limWasPressed[3]  = { false, false, false };
+static int8_t limApproachDir[3] = { 0, 0, 0 }; // -1=Left, +1=Right, 0=unknown
+
+// ================================================================
+// WEBPAGE
+// ================================================================
+static const char INDEX_HTML[] PROGMEM = R"HTML(
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Robot Arm</title>
+  <style>
+    body{font-family:system-ui;margin:20px;background:#0b0f14;color:#e6edf3}
+    button{padding:14px 16px;margin:6px;border-radius:10px;border:1px solid #2a3345;background:#1b2436;color:#e6edf3;font-weight:800}
+    .muted{color:#9fb0c0}
+  </style>
+</head>
+<body>
+  <h2>Robot Arm Controller</h2>
+  <p class="muted">Move Left/Right = gedrückt halten. Memory 1/2: kurz=Move, lang (≥5s)=Save. Home = Memory3.</p>
+
+  <div>
+    <button id="left">Move Left (hold)</button>
+    <button id="right">Move Right (hold)</button>
+  </div>
+
+  <div>
+    <button id="motorChange">Motor wechseln</button>
+    <button id="stop">Stop</button>
+  </div>
+
+  <div>
+    <button id="m1">Memory 1</button>
+    <button id="m2">Memory 2</button>
+    <button id="m3">Home (Memory 3)</button>
+  </div>
+
+  <p id="st" class="muted"></p>
+
+  <script>
+    async function api(p){
+      const r = await fetch(p, { cache:"no-store" });
+      return r.json();
+    }
+
+    async function refresh(){
+      try{
+        const s = await api('/api/status');
+        document.getElementById('st').textContent =
+          `Motor: ${s.motorName} (${s.motor}) | IP: ${s.ip} | webJog: ${s.webJogActive}/${s.webJogDir}`;
+      }catch(e){}
+    }
+
+    setInterval(refresh, 1000);
+    refresh();
+
+    function bindJog(id, dir){
+      const b = document.getElementById(id);
+      const start = () => fetch(`/api/jog/start?dir=${dir}`);
+      const stop  = () => fetch(`/api/jog/stop`);
+
+      b.addEventListener('pointerdown', e=>{ e.preventDefault(); start(); });
+      b.addEventListener('pointerup', e=>{ e.preventDefault(); stop(); });
+      b.addEventListener('pointercancel', e=>{ e.preventDefault(); stop(); });
+      b.addEventListener('mouseleave', ()=>stop());
+    }
+
+    bindJog('left','left');
+    bindJog('right','right');
+
+    document.getElementById('stop').onclick = ()=>fetch('/api/jog/stop');
+    document.getElementById('motorChange').onclick = ()=>fetch('/api/motorChange');
+
+    function bindMem(id, slot){
+      const b = document.getElementById(id);
+      let t0 = 0;
+
+      b.addEventListener('pointerdown', e=>{ e.preventDefault(); t0 = Date.now(); });
+      b.addEventListener('pointerup', async e=>{
+        e.preventDefault();
+        const held = Date.now() - t0;
+        if(held >= 5000) await fetch(`/api/mem/${slot}/save`);
+        else             await fetch(`/api/mem/${slot}/move`);
+      });
+    }
+
+    bindMem('m1',1);
+    bindMem('m2',2);
+    document.getElementById('m3').onclick = ()=>fetch('/api/mem/3/move');
+  </script>
+</body>
+</html>
+)HTML";
+
+// ================================================================
+// FORWARD DECLARATIONS
+// ================================================================
+void setupWeb();
+String statusJson();
+void handleWebJog();
+void moveToHomePosition();
+void CheckAndMoveRight();
+void CheckAndMoveLeft();
+void MotorChange(); // filtered version
+
+// Memory 1
+void loadMemory1FromNVS();
+void moveToMemory1();
+void saveMemory1Now();
+void handleMemory1Button();
+
+// Memory 2
+void loadMemory2FromNVS();
+void moveToMemory2();
+void saveMemory2Now();
+void handleMemory2Button();
+
+// Memory 3 (Home)
+void saveMemory3HomeNow();
+void moveToMemory3();
+void handleMemory3Button();
+
+// Helpers
+inline bool homePressedStable(uint8_t axis);
+inline bool isHomePressed(uint8_t axis);
+inline bool limitBlocksByButton(uint8_t axis, int buttonDir);
+
+// ================================================================
+// SETUP
+// ================================================================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("Robot Arm Initializing...");
+  delay(200);
+
+  setupWeb();
+
+  // Home switches
+  for (int i = 0; i < 3; i++) pinMode(HOME_PINS[i], INPUT_PULLUP);
+
+  // Buttons
+  pinMode(Buttonright_Pin,   INPUT_PULLUP);
+  pinMode(Buttonleft_Pin,    INPUT_PULLUP);
+  pinMode(Buttonchange_Pin,  INPUT_PULLUP);
+  pinMode(Buttonmemory1_Pin, INPUT_PULLUP);
+  pinMode(Buttonmemory2_Pin, INPUT_PULLUP);
+  pinMode(Buttonmemory3_Pin, INPUT_PULLUP);
+  pinMode(Buttonmemory4_Pin, INPUT_PULLUP);
+
+  //  init latch from raw pin state (boot safe)
+  for (int i = 0; i < 3; i++) {
+    limWasPressed[i] = (digitalRead(HOME_PINS[i]) == LOW);
+    limApproachDir[i] = 0; // unknown
+  }
+
+  // Attach servos
+  for (int i = 0; i < 2; i++) {
+    servos[i].setPeriodHertz(50);
+    servos[i].attach(SERVO_PINS[i], 500, 2400);
+    servos[i].write(SERVO_HOME_POS[i]);
+  }
+
+  // Enable pin
+  pinMode(Base_Enable_Pin, OUTPUT);
+  digitalWrite(Base_Enable_Pin, LOW);
+
+  // Stepper setup
+  for (int i = 0; i < 3; i++) {
+    steppers[i].setEnablePin(Base_Enable_Pin);
+    steppers[i].setPinsInverted(false, false, true);
+    steppers[i].enableOutputs();
+    steppers[i].setMaxSpeed(8000);
+    steppers[i].setAcceleration(2500);
+    steppers[i].setMinPulseWidth(3);
+  }
+
+  loadMemory1FromNVS();
+  loadMemory2FromNVS();
+
+  moveToHomePosition();
+  saveMemory3HomeNow();
+
+  Serial.println("Initialization Complete. Ready for commands.");
+}
+
+// ================================================================
+// LOOP
+// ================================================================
+void loop() {
+  webTickRare();
+
+  MotorChange();
+  CheckAndMoveRight();
+  CheckAndMoveLeft();
+  handleMemory1Button();
+  handleMemory2Button();
+  handleMemory3Button();
+
+  handleWebJog();
+}
+
+// ================================================================
+// WEB
+// ================================================================
+void setupWeb() {
+  MARK("web: start AP");
+  WiFi.mode(WIFI_AP);
+  WiFi.setSleep(false);
+
+  String ssid = apName();
+  DBG("AP SSID: " + ssid);
+  DBG(String("AP PASS: ") + AP_PASS);
+
+  WiFi.softAP(ssid.c_str(), AP_PASS);
+  DBG("AP IP: " + WiFi.softAPIP().toString());
+  DBG("Open in browser: http://192.168.4.1/");
+
+  MARK("web: routes");
+
+  server.on("/", HTTP_GET, []() {
+    server.send_P(200, "text/html", INDEX_HTML);
+  });
+
+  server.on("/api/status", HTTP_GET, []() {
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/motorChange", HTTP_GET, []() {
+    Selected_Motor = (Selected_Motor + 1) % 5;
+    DBG(String("API motorChange -> ") + MOTOR_NAMES[Selected_Motor]);
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/jog/start", HTTP_GET, []() {
+    String dir = server.arg("dir");
+    webJogActive = true;
+    webJogDir = (dir == "left") ? -1 : +1;
+    DBG(String("API jog start dir=") + dir);
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/jog/stop", HTTP_GET, []() {
+    webJogActive = false;
+    webJogDir = 0;
+    DBG("API jog stop");
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/mem/1/move", HTTP_GET, []() {
+    moveToMemory1();
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/mem/1/save", HTTP_GET, []() {
+    saveMemory1Now();
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/mem/2/move", HTTP_GET, []() {
+    moveToMemory2();
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/mem/2/save", HTTP_GET, []() {
+    saveMemory2Now();
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.on("/api/mem/3/move", HTTP_GET, []() {
+    moveToMemory3();
+    server.send(200, "application/json", statusJson());
+  });
+
+  server.begin();
+  MARK("web: server started");
+}
+
+String statusJson() {
+  String ip = WiFi.softAPIP().toString();
+  String json = "{";
+  json += "\"motor\":" + String(Selected_Motor) + ",";
+  json += "\"motorName\":\"" + String(MOTOR_NAMES[Selected_Motor]) + "\",";
+  json += "\"ip\":\"" + ip + "\",";
+  json += "\"webJogActive\":" + String(webJogActive ? "true" : "false") + ",";
+  json += "\"webJogDir\":" + String(webJogDir);
+  json += "}";
+  return json;
+}
+
+// ================================================================
+//  LIMIT SWITCH stable read
+// ================================================================
+inline bool homePressedStable(uint8_t axis) {
+  uint32_t now = millis();
+
+  if (now - limLastSampleMs[axis] < LIM_SAMPLE_MS) {
+    return (limLowAccumMs[axis] >= LIM_STABLE_MS);
+  }
+  limLastSampleMs[axis] = now;
+
+  int raw = digitalRead(HOME_PINS[axis]);
+
+  if (raw == LOW) {
+    if (limLowAccumMs[axis] < LIM_STABLE_MS) limLowAccumMs[axis] += LIM_SAMPLE_MS;
+    if (limLowAccumMs[axis] > LIM_STABLE_MS) limLowAccumMs[axis] = LIM_STABLE_MS;
+  } else {
+    limLowAccumMs[axis] = 0;
+  }
+
+  return (limLowAccumMs[axis] >= LIM_STABLE_MS);
+}
+
+inline bool isHomePressed(uint8_t axis) {
+  return homePressedStable(axis);
+}
+
+// ================================================================
+//  Approach-Latch: blocks only the direction that PRESSED the switch
+// ================================================================
+inline bool limitBlocksByButton(uint8_t axis, int buttonDir) {
+  bool pressed = isHomePressed(axis);
+
+  // released -> reset
+  if (!pressed) {
+    limWasPressed[axis]  = false;
+    limApproachDir[axis] = 0;
+    return false;
+  }
+
+  // edge: not pressed -> pressed
+  if (!limWasPressed[axis]) {
+    limWasPressed[axis]  = true;
+    limApproachDir[axis] = (int8_t)buttonDir; // store approach direction
+  }
+
+  // if unknown (e.g. boot already pressed): allow escape
+  if (limApproachDir[axis] == 0) return false;
+
+  // block only the approach direction
+  return (buttonDir == limApproachDir[axis]);
+}
+
+// ================================================================
+// Web-Jog (uses same latch logic)
+// ================================================================
+void handleWebJog() {
+  if (digitalRead(Buttonleft_Pin) == LOW || digitalRead(Buttonright_Pin) == LOW) return;
+  if (!webJogActive || webJogDir == 0) return;
+
+  if (Selected_Motor < 3) {
+    int axis = Selected_Motor;
+    const int buttonDir = webJogDir; // -1 left, +1 right
+
+    if (limitBlocksByButton(axis, buttonDir)) {
+      steppers[axis].setSpeed(0);
+      webJogActive = false;
+      webJogDir = 0;
+      return;
+    }
+
+    int jogSpeed = (axis == 0) ? JOG_SPEED_BASE : JOG_SPEED_OTHER;
+    int maxSpeed = (axis == 0) ? MAXSPEED_BASE : MAXSPEED_OTHER;
+
+    const int speedSign = (buttonDir == +1) ? JOG_RIGHT_SIGN[axis] : -JOG_RIGHT_SIGN[axis];
+
+    steppers[axis].setMaxSpeed(maxSpeed);
+    steppers[axis].setSpeed(speedSign * jogSpeed);
+    steppers[axis].runSpeed();
+  } else {
+    unsigned long now = millis();
+    if (now - lastServoStepMs >= 50) {
+      lastServoStepMs = now;
+      int servoIndex = Selected_Motor - 3;
+      int currentPos = servos[servoIndex].read();
+      int newPos = constrain(currentPos + webJogDir * 5, 0, 180);
+      servos[servoIndex].write(newPos);
+    }
+  }
+}
+
+// ================================================================
+// FUNCTIONS
+// ================================================================
+void loadMemory1FromNVS() {
+  prefs.begin("mem1", true);
+  MB1 = prefs.getLong("b", 0);
+  MS1 = prefs.getLong("s", 0);
+  ME1 = prefs.getLong("e", 0);
+  MR1 = prefs.getUChar("r", 0);
+  MP1 = prefs.getUChar("p", 45);
+  prefs.end();
+  Serial.println("Memory 1 loaded from NVS.");
+}
+
+void loadMemory2FromNVS() {
+  prefs.begin("mem2", true);
+  MB2 = prefs.getLong("b", 0);
+  MS2 = prefs.getLong("s", 0);
+  ME2 = prefs.getLong("e", 0);
+  MR2 = prefs.getUChar("r", 0);
+  MP2 = prefs.getUChar("p", 45);
+  prefs.end();
+  Serial.println("Memory 2 loaded from NVS.");
+}
+
+void saveMemory3HomeNow() {
+  MB3 = steppers[0].currentPosition();
+  MS3 = steppers[1].currentPosition();
+  ME3 = steppers[2].currentPosition();
+  MR3 = (uint8_t)constrain(servos[0].read(), 0, 180);
+  MP3 = (uint8_t)constrain(servos[1].read(), 0, 180);
+
+  prefs.begin("mem3", false);
+  prefs.putLong("b", MB3);
+  prefs.putLong("s", MS3);
+  prefs.putLong("e", ME3);
+  prefs.putUChar("r", MR3);
+  prefs.putUChar("p", MP3);
+  prefs.end();
+
+  Serial.println("Memory 3 (Home) saved automatically after homing (NVS).");
+}
+
+// ================================================================
+//  Homing with time-based timeout
+// ================================================================
+void moveToHomePosition() {
+  Serial.println("Moving to home position...");
+
+  for (int i = 0; i < 2; i++) servos[i].write(SERVO_HOME_POS[i]);
+
+  for (int i = 0; i < 3; i++) {
+    steppers[i].setMaxSpeed(10000);
+    steppers[i].setSpeed(HOME_DIR[i] * 3000);
+  }
+
+  bool homed[3] = { false, false, false };
+  const uint32_t HOMING_TIMEOUT_MS = 60000;
+  uint32_t t0 = millis();
+
+  while (true) {
+    int homeReached = 0;
+
+    for (int i = 0; i < 3; i++) {
+      if (!homed[i]) {
+        if (isHomePressed(i)) {
+         steppers[i].stop();
+
+           //  Homing-Approach Richtung in Button-Richtung umrechnen und merken:
+          int approachButtonDir = (HOME_DIR[i] == JOG_RIGHT_SIGN[i]) ? +1 : -1;
+           limWasPressed[i]  = true;
+          limApproachDir[i] = (int8_t)approachButtonDir;
+
+          steppers[i].setCurrentPosition(0);
+          homed[i] = true;
+          Serial.print(MOTOR_NAMES[i]);
+          Serial.println(" at home position.");
+
+        } else {
+          steppers[i].runSpeed();
+        }
+      }
+      if (homed[i]) homeReached++;
+    }
+
+    if (homeReached >= 3) {
+      Serial.println("All steppers at home position.");
+      break;
+    }
+
+    webTickRare();
+
+    if (millis() - t0 > HOMING_TIMEOUT_MS) {
+      Serial.printf("Homing timeout after %lu ms! Raw switches: B=%d S=%d E=%d\n",
+        (unsigned long)(millis() - t0),
+        digitalRead(HOME_PINS[0]),
+        digitalRead(HOME_PINS[1]),
+        digitalRead(HOME_PINS[2])
+      );
+      break;
+    }
+  }
+}
+
+// ================================================================
+// NORMAL BUTTON JOG (Approach-Latch blocking)
+// ================================================================
+void CheckAndMoveRight() {
+  if (digitalRead(Buttonright_Pin) != LOW) return;
+
+  Serial.print("Right Button Pressed - Moving ");
+  Serial.println(MOTOR_NAMES[Selected_Motor]);
+
+  if (Selected_Motor < 3) {
+    int axis = Selected_Motor;
+    const int buttonDir = +1;
+
+    if (limitBlocksByButton(axis, buttonDir)) {
+      Serial.println("Limit aktiv -> RIGHT Richtung gesperrt (Approach-Latch).");
+      while (digitalRead(Buttonright_Pin) == LOW) webTickRare();
+      yield();
+      return;
+    }
+
+    int jogSpeed = (axis == 0) ? JOG_SPEED_BASE : JOG_SPEED_OTHER;
+    int maxSpeed = (axis == 0) ? MAXSPEED_BASE : MAXSPEED_OTHER;
+
+    const int speedSign = JOG_RIGHT_SIGN[axis];
+
+    steppers[axis].setMaxSpeed(maxSpeed);
+    steppers[axis].setSpeed(speedSign * jogSpeed);
+
+    while (digitalRead(Buttonright_Pin) == LOW) {
+      if (limitBlocksByButton(axis, buttonDir)) {
+        steppers[axis].setSpeed(0);
+        Serial.println("Limit erreicht -> RIGHT gesperrt, Gegenrichtung frei.");
+        break;
+      }
+      steppers[axis].runSpeed();
+      webTickRare();
+    }
+  } else {
+    int servoIndex = Selected_Motor - 3;
+    int currentPos = servos[servoIndex].read();
+
+    while (digitalRead(Buttonright_Pin) == LOW) {
+      int newPos = min(currentPos + 5, 180);
+      servos[servoIndex].write(newPos);
+      currentPos = newPos;
+      webTickRare();
+    }
+  }
+
+  yield();
+}
+
+void CheckAndMoveLeft() {
+  if (digitalRead(Buttonleft_Pin) != LOW) return;
+
+  Serial.print("Left Button Pressed - Moving ");
+  Serial.println(MOTOR_NAMES[Selected_Motor]);
+
+  if (Selected_Motor < 3) {
+    int axis = Selected_Motor;
+    const int buttonDir = -1;
+
+    if (limitBlocksByButton(axis, buttonDir)) {
+      Serial.println("Limit aktiv -> LEFT Richtung gesperrt (Approach-Latch).");
+      while (digitalRead(Buttonleft_Pin) == LOW) webTickRare();
+      yield();
+      return;
+    }
+
+    int jogSpeed = (axis == 0) ? JOG_SPEED_BASE : JOG_SPEED_OTHER;
+    int maxSpeed = (axis == 0) ? MAXSPEED_BASE : MAXSPEED_OTHER;
+
+    const int speedSign = -JOG_RIGHT_SIGN[axis];
+
+    steppers[axis].setMaxSpeed(maxSpeed);
+    steppers[axis].setSpeed(speedSign * jogSpeed);
+
+    while (digitalRead(Buttonleft_Pin) == LOW) {
+      if (limitBlocksByButton(axis, buttonDir)) {
+        steppers[axis].setSpeed(0);
+        Serial.println("Limit erreicht -> LEFT gesperrt, Gegenrichtung frei.");
+        break;
+      }
+      steppers[axis].runSpeed();
+      webTickRare();
+    }
+  } else {
+    int servoIndex = Selected_Motor - 3;
+    int currentPos = servos[servoIndex].read();
+
+    while (digitalRead(Buttonleft_Pin) == LOW) {
+      int newPos = max(currentPos - 5, 0);
+      servos[servoIndex].write(newPos);
+      currentPos = newPos;
+      webTickRare();
+    }
+  }
+
+  yield();
+}
+
+// ================================================================
+//  MotorChange (software-filter + latch)
+// ================================================================
+void MotorChange() {
+  uint32_t now = millis();
+  if (now - chgLastSampleMs < CHG_SAMPLE_MS) return;
+  chgLastSampleMs = now;
+
+  int raw = digitalRead(Buttonchange_Pin);
+
+  if (raw == HIGH) {
+    chgLowAccumMs = 0;
+    chgLatched = false;
+    return;
+  }
+
+  if (chgLowAccumMs < CHG_STABLE_MS) {
+    chgLowAccumMs += CHG_SAMPLE_MS;
+    if (chgLowAccumMs > CHG_STABLE_MS) chgLowAccumMs = CHG_STABLE_MS;
+  }
+
+  if (!chgLatched && chgLowAccumMs >= CHG_STABLE_MS) {
+    chgLatched = true;
+    Selected_Motor = (Selected_Motor + 1) % 5;
+    Serial.print("Selected Motor Changed to: ");
+    Serial.print(Selected_Motor);
+    Serial.print(" (");
+    Serial.print(MOTOR_NAMES[Selected_Motor]);
+    Serial.println(")");
+  }
+}
+
+// ----------------------- Memory 1 -----------------------
+void moveToMemory1() {
+  Serial.println("Moving to Memory Position 1");
+  steppers[0].moveTo(MB1);
+  steppers[1].moveTo(MS1);
+  steppers[2].moveTo(ME1);
+  servos[0].write(MR1);
+  servos[1].write(MP1);
+
+  while (steppers[0].distanceToGo() != 0 ||
+         steppers[1].distanceToGo() != 0 ||
+         steppers[2].distanceToGo() != 0) {
+    steppers[0].run();
+    steppers[1].run();
+    steppers[2].run();
+    webTickRare();
+  }
+}
+
+void saveMemory1Now() {
+  MB1 = steppers[0].currentPosition();
+  MS1 = steppers[1].currentPosition();
+  ME1 = steppers[2].currentPosition();
+  MR1 = (uint8_t)constrain(servos[0].read(), 0, 180);
+  MP1 = (uint8_t)constrain(servos[1].read(), 0, 180);
+
+  prefs.begin("mem1", false);
+  prefs.putLong("b", MB1);
+  prefs.putLong("s", MS1);
+  prefs.putLong("e", ME1);
+  prefs.putUChar("r", MR1);
+  prefs.putUChar("p", MP1);
+  prefs.end();
+
+  Serial.println("Memory 1 gespeichert (NVS).");
+}
+
+void handleMemory1Button() {
+  if (digitalRead(Buttonmemory1_Pin) != LOW) return;
+  delay(20);
+  if (digitalRead(Buttonmemory1_Pin) != LOW) return;
+
+  uint32_t held = 0;
+  bool saved = false;
+
+  while (digitalRead(Buttonmemory1_Pin) == LOW) {
+    delay(HOLD_STEP_MS);
+    held += HOLD_STEP_MS;
+    webTickRare();
+    if (!saved && held >= HOLD_TIME_MS) {
+      saveMemory1Now();
+      saved = true;
+    }
+  }
+
+  delay(20);
+  if (!saved) moveToMemory1();
+}
+
+// ----------------------- Memory 2 -----------------------
+void moveToMemory2() {
+  Serial.println("Moving to Memory Position 2");
+  steppers[0].moveTo(MB2);
+  steppers[1].moveTo(MS2);
+  steppers[2].moveTo(ME2);
+  servos[0].write(MR2);
+  servos[1].write(MP2);
+
+  while (steppers[0].distanceToGo() != 0 ||
+         steppers[1].distanceToGo() != 0 ||
+         steppers[2].distanceToGo() != 0) {
+    steppers[0].run();
+    steppers[1].run();
+    steppers[2].run();
+    webTickRare();
+  }
+}
+
+void saveMemory2Now() {
+  MB2 = steppers[0].currentPosition();
+  MS2 = steppers[1].currentPosition();
+  ME2 = steppers[2].currentPosition();
+  MR2 = (uint8_t)constrain(servos[0].read(), 0, 180);
+  MP2 = (uint8_t)constrain(servos[1].read(), 0, 180);
+
+  prefs.begin("mem2", false);
+  prefs.putLong("b", MB2);
+  prefs.putLong("s", MS2);
+  prefs.putLong("e", ME2);
+  prefs.putUChar("r", MR2);
+  prefs.putUChar("p", MP2);
+  prefs.end();
+
+  Serial.println("Memory 2 gespeichert (NVS).");
+}
+
+void handleMemory2Button() {
+  if (digitalRead(Buttonmemory2_Pin) != LOW) return;
+  delay(20);
+  if (digitalRead(Buttonmemory2_Pin) != LOW) return;
+
+  uint32_t held = 0;
+  bool saved = false;
+
+  while (digitalRead(Buttonmemory2_Pin) == LOW) {
+    delay(HOLD_STEP_MS);
+    held += HOLD_STEP_MS;
+    webTickRare();
+    if (!saved && held >= HOLD_TIME_MS) {
+      saveMemory2Now();
+      saved = true;
+    }
+  }
+
+  delay(20);
+  if (!saved) moveToMemory2();
+}
+
+// ----------------------- Memory 3 (Home) -----------------------
+void moveToMemory3() {
+  Serial.println("Moving to Memory Position 3 (Home)");
+  steppers[0].moveTo(MB3);
+  steppers[1].moveTo(MS3);
+  steppers[2].moveTo(ME3);
+  servos[0].write(MR3);
+  servos[1].write(MP3);
+
+  while (steppers[0].distanceToGo() != 0 ||
+         steppers[1].distanceToGo() != 0 ||
+         steppers[2].distanceToGo() != 0) {
+    steppers[0].run();
+    steppers[1].run();
+    steppers[2].run();
+    webTickRare();
+  }
+}
+
+void handleMemory3Button() {
+  if (digitalRead(Buttonmemory3_Pin) != LOW) return;
+  delay(20);
+  if (digitalRead(Buttonmemory3_Pin) != LOW) return;
+
+  while (digitalRead(Buttonmemory3_Pin) == LOW) {
+    webTickRare();
+  }
+
+  delay(20);
+  moveToMemory3();
+}
