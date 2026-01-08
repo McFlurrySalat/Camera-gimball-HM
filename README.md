@@ -1,47 +1,40 @@
-# Stativ
-Selbst gebautes elektrisch verfahrbares Kamera Stativ, welches unterschiedliche Position im Raum anfahren kann. Dieses Repository enthält des gesamten Code um diesen Projekt zu realiseren.
+# Camera-gimball
+Self-made camera gimball form ikea tertial lamp
 
 
-# 🎥 Stativ Ansteuerung
-## Schrittmotoren
+# 🎥 Camera Gimbal Project
 
-## Servo
+This project is developed as part of our engineering course at the **University of Applied Science of Munich (Hochschule München)**.  
+We are building a motorized **camera gimbal system** capable of precise, automated motion control — designed to stabilize and position a mounted camera or lamp dynamically.
 
-# Benutzeroberfläche
-## Knöpfe
+---
 
-## Webinterface
+## 🧠 Project Goals
+- Develop a functional multi-axis gimbal using microcontrollers (STM32 or similar)
+- Implement smooth and reliable motor control (servo or stepper)
+- Add position memory for preset movements or automatic tracking
+- Explore user control options and position feedback integration
 
+---
 
 ## 💻 Technologies
-- ESP32
+We’re still finalizing our setup, but currently considering:
+- **Languages:** C++ 
+- **Hardware:**  Soldered ESP32-WROVER-E Mikrochip 
+- **IDE:** Visual Studio Code + PlatformIO or STM32CubeIDE  
 
-# Aufbau Programm
-## main.h
-setup() von Schrittmotoren, Servos und Interfaces(Knöpfe,Web Interface) **Thomas** bis Donnerstag
-
-## main.c
-- Steuerung der Motoren und Servos: Treiber Kommunikation:(https://github.com/Circuit-Digest/Interfacing-TMC2209-Stepper-Motor-Driver-with-Arduino) und PWM Modulation für Servos
-- Position Zuordnung für die Motoren
-- Intergation der Knöpfe mit Interrupts
-- Bildschirm Anzeige
-- Web Interface Komunikation (in seperate funktion) siehe: https://esp32io.com/tutorials/esp32-web-server
-  
-# Libaries
--ESP32Servo.h: servo control
--AccelStepper: control tmc2209 treiber
-- WiFi.h
-- ArduinoJson.h
-
+---
 
 ## 👥 Team
 Developed by:
-- **Thomas**  
-- **Luis Villar**
+- **Luis Villar**  
+- **Thomas Nikola**
 - **Maximilian Münzberg**
 
+---
+
 ## ⚖️ License
-This project is based on preivous student project under the [MIT License](LICENSE).
+This project is licensed under the [MIT License](LICENSE).
 
 ---
 
